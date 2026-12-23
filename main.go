@@ -3,25 +3,44 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
+	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Content is the request format used by the prompt test.
-type Content struct {
-	Title       string  `json:"title" jsonschema:"The title to submit"`
-	Description *string `json:"description,omitempty" jsonschema:"The description to submit"`
-}
+const (
+	serverName    = "mcp-server"
+	serverVersion = "v1.0.0"
+	userAgent     = "mcp-server/1.0"
+	httpTimeout   = 10 * time.Second
+
+	yahooFinanceBaseURL = "https://query1.finance.yahoo.com/v8/finance/chart/"
+)
+
+var (
+	// These are the currencies requested from CoinGecko and accepted by bitcoin_price.
+	supportedBitcoinCurrencies = []string{"USD", "EUR", "GBP", "JPY", "AUD", "CAD"}
+	coinGeckoEndpoint          = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=" +
+		strings.ToLower(strings.Join(supportedBitcoinCurrencies, ","))
+	// A shared client reuses connections and bounds every API call with a timeout.
+	httpClient = &http.Client{Timeout: httpTimeout}
+)
 
 // BitcoinPriceArguments is the input schema for the bitcoin_price tool.
 type BitcoinPriceArguments struct {
-	Currency string `json:"currency" jsonschema:"The currency to get the Bitcoin price in (USD, EUR, GBP, etc)"`
+	// omitempty makes the currency optional in the generated JSON schema.
+	Currency string `json:"currency,omitempty" jsonschema:"The currency to get the Bitcoin price in (USD, EUR, GBP, etc)"`
 }
 
 // StockPriceArguments is the input schema for the stock_price tool.
@@ -31,14 +50,7 @@ type StockPriceArguments struct {
 
 // CoinGeckoResponse contains the currency fields returned by the CoinGecko API.
 type CoinGeckoResponse struct {
-	Bitcoin struct {
-		USD float64 `json:"usd"`
-		EUR float64 `json:"eur"`
-		GBP float64 `json:"gbp"`
-		JPY float64 `json:"jpy"`
-		AUD float64 `json:"aud"`
-		CAD float64 `json:"cad"`
-	} `json:"bitcoin"`
+	Bitcoin map[string]float64 `json:"bitcoin"`
 }
 
 // YahooFinanceResponse models the fields needed from Yahoo Finance's chart API.
@@ -56,15 +68,20 @@ type YahooFinanceResponse struct {
 	} `json:"chart"`
 }
 
+type bitcoinPriceFetcher func(ctx context.Context, currency string) (float64, error)
+type stockPriceFetcher func(ctx context.Context, symbol string) (float64, string, error)
+
 // main creates the MCP server and runs it over stdin/stdout.
 func main() {
 	log.Println("Starting MCP Server...")
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	server := newMCPServer()
 
-	// Start the server
 	log.Println("MCP Server is now running and waiting for requests...")
-	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("Server error: %v", err)
 	}
 }
@@ -77,27 +94,34 @@ func newMCPServer() *mcp.Server {
 // newMCPServerWithPriceFetchers builds the server with injectable price fetchers.
 // Injecting these dependencies keeps MCP tests deterministic and network-free.
 func newMCPServerWithPriceFetchers(
-	fetchBitcoinPrice func(string) (float64, error),
-	fetchStockPrice func(string) (float64, string, error),
+	fetchBitcoin bitcoinPriceFetcher,
+	fetchStock stockPriceFetcher,
 ) *mcp.Server {
 	server := mcp.NewServer(
-		&mcp.Implementation{Name: "mcp-server", Version: "v1.0.0"},
-		nil,
+		&mcp.Implementation{Name: serverName, Version: serverVersion},
+		&mcp.ServerOptions{
+			Instructions: "Use stock_price to look up the latest stock price for a ticker symbol " +
+				"and bitcoin_price to look up the latest Bitcoin price in USD, EUR, GBP, JPY, AUD, or CAD.",
+		},
 	)
 
 	// Register "stock_price" tool
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "stock_price",
 		Description: "Get the latest stock price for a ticker symbol",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, arguments StockPriceArguments) (*mcp.CallToolResult, any, error) {
+		Annotations: &mcp.ToolAnnotations{
+			Title:        "Get Stock Price",
+			ReadOnlyHint: true,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, arguments StockPriceArguments) (*mcp.CallToolResult, any, error) {
 		log.Printf("Received request for stock_price tool with symbol: %s", arguments.Symbol)
 
-		symbol := arguments.Symbol
+		symbol := strings.TrimSpace(arguments.Symbol)
 		if symbol == "" {
 			return nil, nil, fmt.Errorf("stock symbol is required")
 		}
 
-		price, currency, err := fetchStockPrice(symbol)
+		price, currency, err := fetchStock(ctx, symbol)
 		if err != nil {
 			return nil, nil, fmt.Errorf("error fetching stock price: %w", err)
 		}
@@ -117,17 +141,20 @@ func newMCPServerWithPriceFetchers(
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "bitcoin_price",
 		Description: "Get the latest Bitcoin price in various currencies",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, arguments BitcoinPriceArguments) (*mcp.CallToolResult, any, error) {
+		Annotations: &mcp.ToolAnnotations{
+			Title:        "Get Bitcoin Price",
+			ReadOnlyHint: true,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, arguments BitcoinPriceArguments) (*mcp.CallToolResult, any, error) {
 		log.Printf("Received request for bitcoin_price tool with currency: %s", arguments.Currency)
 
-		// Keep the existing behavior: an omitted currency defaults to USD.
-		currency := arguments.Currency
-		if currency == "" {
-			currency = "USD"
+		// An omitted currency defaults to USD; unsupported currencies are rejected.
+		currency, err := normalizeBitcoinCurrency(arguments.Currency)
+		if err != nil {
+			return nil, nil, err
 		}
 
-		// The fetcher is injected so production and tests can use different implementations.
-		price, err := fetchBitcoinPrice(currency)
+		price, err := fetchBitcoin(ctx, currency)
 		if err != nil {
 			return nil, nil, fmt.Errorf("error fetching Bitcoin price: %w", err)
 		}
@@ -186,19 +213,51 @@ func newMCPServerWithPriceFetchers(
 	return server
 }
 
+// normalizeBitcoinCurrency trims and upper-cases the currency, defaults an empty
+// value to USD, and rejects currencies the CoinGecko request does not fetch.
+func normalizeBitcoinCurrency(currency string) (string, error) {
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if currency == "" {
+		currency = "USD"
+	}
+	if !slices.Contains(supportedBitcoinCurrencies, currency) {
+		return "", fmt.Errorf("unsupported currency: %s (supported: %s)",
+			currency, strings.Join(supportedBitcoinCurrencies, ", "))
+	}
+	return currency, nil
+}
+
 // getBitcoinPrice retrieves the current Bitcoin price from CoinGecko.
-func getBitcoinPrice(currency string) (float64, error) {
-	// A timeout prevents a slow API response from blocking the MCP server indefinitely.
-	client := &http.Client{
-		Timeout: 10 * time.Second,
+func getBitcoinPrice(ctx context.Context, currency string) (float64, error) {
+	return fetchBitcoinPrice(ctx, httpClient, coinGeckoEndpoint, currency)
+}
+
+// fetchBitcoinPrice performs the CoinGecko request against an explicit endpoint so
+// tests can point it at a local server.
+func fetchBitcoinPrice(ctx context.Context, client *http.Client, endpoint, currency string) (float64, error) {
+	currency, err := normalizeBitcoinCurrency(currency)
+	if err != nil {
+		return 0, err
 	}
 
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, fmt.Errorf("creating CoinGecko request: %w", err)
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", userAgent)
+
 	// CoinGecko returns all supported currencies in one response.
-	resp, err := client.Get("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd,eur,gbp,jpy,aud,cad")
+	resp, err := client.Do(request)
 	if err != nil {
 		return 0, fmt.Errorf("error making request to CoinGecko API: %w", err)
 	}
 	defer resp.Body.Close()
+
+	// A non-200 response does not contain the price payload expected below.
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("CoinGecko returned HTTP status %s", resp.Status)
+	}
 
 	// Read the complete response before decoding it as JSON.
 	body, err := io.ReadAll(resp.Body)
@@ -206,49 +265,42 @@ func getBitcoinPrice(currency string) (float64, error) {
 		return 0, fmt.Errorf("error reading response body: %w", err)
 	}
 
-	// Decode only the fields declared in CoinGeckoResponse.
 	var coinGeckoResp CoinGeckoResponse
-	err = json.Unmarshal(body, &coinGeckoResp)
-	if err != nil {
+	if err := json.Unmarshal(body, &coinGeckoResp); err != nil {
 		return 0, fmt.Errorf("error parsing JSON response: %w", err)
 	}
 
-	// Match the requested currency to the corresponding CoinGecko field.
-	var price float64
-	switch currency {
-	case "USD", "usd":
-		price = coinGeckoResp.Bitcoin.USD
-	case "EUR", "eur":
-		price = coinGeckoResp.Bitcoin.EUR
-	case "GBP", "gbp":
-		price = coinGeckoResp.Bitcoin.GBP
-	case "JPY", "jpy":
-		price = coinGeckoResp.Bitcoin.JPY
-	case "AUD", "aud":
-		price = coinGeckoResp.Bitcoin.AUD
-	case "CAD", "cad":
-		price = coinGeckoResp.Bitcoin.CAD
-	default:
-		return 0, fmt.Errorf("unsupported currency: %s", currency)
+	price, ok := coinGeckoResp.Bitcoin[strings.ToLower(currency)]
+	if !ok || price <= 0 {
+		return 0, fmt.Errorf("CoinGecko returned no price for %s", currency)
 	}
 
 	return price, nil
 }
 
 // getStockPrice retrieves the latest regular-market price from Yahoo Finance.
-func getStockPrice(symbol string) (float64, string, error) {
-	// PathEscape prevents a ticker value from changing the URL structure.
-	endpoint := "https://query1.finance.yahoo.com/v8/finance/chart/" +
-		url.PathEscape(symbol) + "?interval=1m&range=1d"
+func getStockPrice(ctx context.Context, symbol string) (float64, string, error) {
+	return fetchStockPrice(ctx, httpClient, yahooFinanceBaseURL, symbol)
+}
 
-	request, err := http.NewRequest(http.MethodGet, endpoint, nil)
+// fetchStockPrice performs the Yahoo Finance request against an explicit base URL
+// so tests can point it at a local server.
+func fetchStockPrice(ctx context.Context, client *http.Client, baseURL, symbol string) (float64, string, error) {
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return 0, "", fmt.Errorf("stock symbol is required")
+	}
+
+	// PathEscape prevents a ticker value from changing the URL structure.
+	endpoint := baseURL + url.PathEscape(symbol) + "?interval=1m&range=1d"
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, "", fmt.Errorf("creating Yahoo Finance request: %w", err)
 	}
 	// Yahoo Finance can reject requests without a descriptive user agent.
-	request.Header.Set("User-Agent", "mcp-server/1.0")
+	request.Header.Set("User-Agent", userAgent)
 
-	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(request)
 	if err != nil {
 		return 0, "", fmt.Errorf("requesting Yahoo Finance: %w", err)
@@ -280,7 +332,7 @@ func getStockPrice(symbol string) (float64, string, error) {
 
 	// The result's meta object contains the latest price and its currency.
 	meta := yahooResp.Chart.Result[0].Meta
-	if meta.RegularMarketPrice == 0 {
+	if meta.RegularMarketPrice <= 0 {
 		return 0, "", fmt.Errorf("Yahoo Finance returned no regular market price for symbol %s", symbol)
 	}
 	if meta.Currency == "" {
