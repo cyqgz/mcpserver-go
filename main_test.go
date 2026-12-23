@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -57,6 +58,10 @@ func TestOfficialMCPServer(t *testing.T) {
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
 			t.Errorf("tool %q missing read-only annotation", tool.Name)
 		}
+		uiMeta, ok := tool.Meta["ui"].(map[string]any)
+		if !ok || uiMeta["resourceUri"] != priceDashboardURI {
+			t.Errorf("tool %q _meta.ui.resourceUri = %#v, want %q", tool.Name, tool.Meta["ui"], priceDashboardURI)
+		}
 	}
 	for _, name := range []string{"bitcoin_price", "stock_price"} {
 		if !gotNames[name] {
@@ -91,6 +96,16 @@ func TestOfficialMCPServer(t *testing.T) {
 		const prefix = "The current stock price for AAPL is 234.56 USD (as of "
 		if !strings.HasPrefix(text.Text, prefix) {
 			t.Errorf("got text %q, want prefix %q", text.Text, prefix)
+		}
+		structured, ok := result.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatalf("got structured content type %T, want map[string]any", result.StructuredContent)
+		}
+		if structured["symbol"] != "AAPL" || structuredFloat(t, structured["price"]) != 234.56 || structured["currency"] != "USD" {
+			t.Errorf("unexpected stock structured content: %#v", structured)
+		}
+		if asOf, _ := structured["asOf"].(string); asOf == "" {
+			t.Errorf("stock structured content missing asOf: %#v", structured)
 		}
 	})
 
@@ -144,6 +159,13 @@ func TestOfficialMCPServer(t *testing.T) {
 		if !strings.HasPrefix(text.Text, prefix) {
 			t.Errorf("got text %q, want prefix %q", text.Text, prefix)
 		}
+		structured, ok := result.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatalf("got structured content type %T, want map[string]any", result.StructuredContent)
+		}
+		if structuredFloat(t, structured["price"]) != 12345.67 || structured["currency"] != "EUR" {
+			t.Errorf("unexpected Bitcoin structured content: %#v", structured)
+		}
 	})
 
 	t.Run("bitcoin_price defaults to USD", func(t *testing.T) {
@@ -167,6 +189,13 @@ func TestOfficialMCPServer(t *testing.T) {
 		const prefix = "The current Bitcoin price is 12345.67 USD (as of "
 		if !strings.HasPrefix(text.Text, prefix) {
 			t.Errorf("got text %q, want prefix %q", text.Text, prefix)
+		}
+		structured, ok := result.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatalf("got structured content type %T, want map[string]any", result.StructuredContent)
+		}
+		if structured["currency"] != "USD" {
+			t.Errorf("got structured currency %v, want USD", structured["currency"])
 		}
 	})
 
@@ -234,11 +263,27 @@ func TestOfficialMCPServer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("listing resources: %v", err)
 		}
-		if len(resources.Resources) != 1 {
-			t.Fatalf("got %d resources, want 1", len(resources.Resources))
+		if len(resources.Resources) != 2 {
+			t.Fatalf("got %d resources, want 2", len(resources.Resources))
 		}
-		if resources.Resources[0].URI != "http://resource.com/test" {
-			t.Errorf("got resource URI %q, want %q", resources.Resources[0].URI, "http://resource.com/test")
+		byURI := map[string]*mcp.Resource{}
+		for _, resource := range resources.Resources {
+			byURI[resource.URI] = resource
+		}
+
+		demo, ok := byURI["http://resource.com/test"]
+		if !ok {
+			t.Fatal("demo resource http://resource.com/test was not registered")
+		}
+		if demo.MIMEType != "application/json" {
+			t.Errorf("got demo resource MIME type %q, want %q", demo.MIMEType, "application/json")
+		}
+		dashboard, ok := byURI[priceDashboardURI]
+		if !ok {
+			t.Fatalf("UI resource %q was not registered", priceDashboardURI)
+		}
+		if dashboard.MIMEType != mcpAppMIMEType {
+			t.Errorf("got dashboard MIME type %q, want %q", dashboard.MIMEType, mcpAppMIMEType)
 		}
 
 		result, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{
@@ -261,7 +306,45 @@ func TestOfficialMCPServer(t *testing.T) {
 		if content.Text != want {
 			t.Errorf("got resource text %q, want %q", content.Text, want)
 		}
+
+		dashboardResult, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{
+			URI: priceDashboardURI,
+		})
+		if err != nil {
+			t.Fatalf("reading dashboard resource: %v", err)
+		}
+		if len(dashboardResult.Contents) != 1 {
+			t.Fatalf("got %d dashboard contents, want 1", len(dashboardResult.Contents))
+		}
+		dashboardContent := dashboardResult.Contents[0]
+		if dashboardContent.URI != priceDashboardURI {
+			t.Errorf("got dashboard content URI %q, want %q", dashboardContent.URI, priceDashboardURI)
+		}
+		if dashboardContent.MIMEType != mcpAppMIMEType {
+			t.Errorf("got dashboard content MIME type %q, want %q", dashboardContent.MIMEType, mcpAppMIMEType)
+		}
+		if !strings.Contains(dashboardContent.Text, "<!DOCTYPE html>") ||
+			!strings.Contains(dashboardContent.Text, "ui/initialize") {
+			t.Errorf("dashboard content does not look like an MCP App view")
+		}
 	})
+}
+
+func structuredFloat(t *testing.T, value any) float64 {
+	t.Helper()
+	switch v := value.(type) {
+	case float64:
+		return v
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			t.Fatalf("converting structured number %v: %v", v, err)
+		}
+		return f
+	default:
+		t.Fatalf("got structured number type %T, want float64 or json.Number", value)
+		return 0
+	}
 }
 
 func toolResultText(t *testing.T, result *mcp.CallToolResult) string {

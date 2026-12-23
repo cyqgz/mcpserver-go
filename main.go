@@ -26,6 +26,10 @@ const (
 	httpTimeout   = 10 * time.Second
 
 	yahooFinanceBaseURL = "https://query1.finance.yahoo.com/v8/finance/chart/"
+
+	// MCP Apps UI resource declared by both price tools via _meta.ui.resourceUri.
+	priceDashboardURI = "ui://mcp-server/price-dashboard.html"
+	mcpAppMIMEType    = "text/html;profile=mcp-app"
 )
 
 var (
@@ -46,6 +50,21 @@ type BitcoinPriceArguments struct {
 // StockPriceArguments is the input schema for the stock_price tool.
 type StockPriceArguments struct {
 	Symbol string `json:"symbol" jsonschema:"The ticker symbol (for example, AAPL or MSFT)"`
+}
+
+// StockPriceResult is the structured content returned by the stock_price tool.
+type StockPriceResult struct {
+	Symbol   string  `json:"symbol" jsonschema:"The ticker symbol"`
+	Price    float64 `json:"price" jsonschema:"The latest stock price"`
+	Currency string  `json:"currency" jsonschema:"The currency of the price"`
+	AsOf     string  `json:"asOf" jsonschema:"The time the price was retrieved"`
+}
+
+// BitcoinPriceResult is the structured content returned by the bitcoin_price tool.
+type BitcoinPriceResult struct {
+	Currency string  `json:"currency" jsonschema:"The currency of the price"`
+	Price    float64 `json:"price" jsonschema:"The latest Bitcoin price"`
+	AsOf     string  `json:"asOf" jsonschema:"The time the price was retrieved"`
 }
 
 // CoinGeckoResponse contains the currency fields returned by the CoinGecko API.
@@ -113,28 +132,39 @@ func newMCPServerWithPriceFetchers(
 			Title:        "Get Stock Price",
 			ReadOnlyHint: true,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, arguments StockPriceArguments) (*mcp.CallToolResult, any, error) {
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"resourceUri": priceDashboardURI,
+			},
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, arguments StockPriceArguments) (*mcp.CallToolResult, StockPriceResult, error) {
 		log.Printf("Received request for stock_price tool with symbol: %s", arguments.Symbol)
 
 		symbol := strings.TrimSpace(arguments.Symbol)
 		if symbol == "" {
-			return nil, nil, fmt.Errorf("stock symbol is required")
+			return nil, StockPriceResult{}, fmt.Errorf("stock symbol is required")
 		}
 
 		price, currency, err := fetchStock(ctx, symbol)
 		if err != nil {
-			return nil, nil, fmt.Errorf("error fetching stock price: %w", err)
+			return nil, StockPriceResult{}, fmt.Errorf("error fetching stock price: %w", err)
 		}
 
+		asOf := time.Now().Format(time.RFC1123)
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{Text: fmt.Sprintf("The current stock price for %s is %.2f %s (as of %s)",
-					symbol,
-					price,
-					currency,
-					time.Now().Format(time.RFC1123))},
-			},
-		}, nil, nil
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: fmt.Sprintf("The current stock price for %s is %.2f %s (as of %s)",
+						symbol,
+						price,
+						currency,
+						asOf)},
+				},
+			}, StockPriceResult{
+				Symbol:   symbol,
+				Price:    price,
+				Currency: currency,
+				AsOf:     asOf,
+			}, nil
 	})
 
 	// Register "bitcoin_price" tool
@@ -145,28 +175,38 @@ func newMCPServerWithPriceFetchers(
 			Title:        "Get Bitcoin Price",
 			ReadOnlyHint: true,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, arguments BitcoinPriceArguments) (*mcp.CallToolResult, any, error) {
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"resourceUri": priceDashboardURI,
+			},
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, arguments BitcoinPriceArguments) (*mcp.CallToolResult, BitcoinPriceResult, error) {
 		log.Printf("Received request for bitcoin_price tool with currency: %s", arguments.Currency)
 
 		// An omitted currency defaults to USD; unsupported currencies are rejected.
 		currency, err := normalizeBitcoinCurrency(arguments.Currency)
 		if err != nil {
-			return nil, nil, err
+			return nil, BitcoinPriceResult{}, err
 		}
 
 		price, err := fetchBitcoin(ctx, currency)
 		if err != nil {
-			return nil, nil, fmt.Errorf("error fetching Bitcoin price: %w", err)
+			return nil, BitcoinPriceResult{}, fmt.Errorf("error fetching Bitcoin price: %w", err)
 		}
 
+		asOf := time.Now().Format(time.RFC1123)
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{Text: fmt.Sprintf("The current Bitcoin price is %.2f %s (as of %s)",
-					price,
-					currency,
-					time.Now().Format(time.RFC1123))},
-			},
-		}, nil, nil
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: fmt.Sprintf("The current Bitcoin price is %.2f %s (as of %s)",
+						price,
+						currency,
+						asOf)},
+				},
+			}, BitcoinPriceResult{
+				Currency: currency,
+				Price:    price,
+				AsOf:     asOf,
+			}, nil
 	})
 
 	// Register a prompt that expands a title into a user-role message.
@@ -209,6 +249,36 @@ func newMCPServerWithPriceFetchers(
 		}, nil
 	})
 	log.Println("Successfully added resource: http://resource.com/test")
+
+	// Register the MCP Apps view referenced by both price tools' _meta.ui.resourceUri.
+	server.AddResource(&mcp.Resource{
+		URI:         priceDashboardURI,
+		Name:        "price_dashboard",
+		Description: "Interactive dashboard that displays stock and Bitcoin price results",
+		MIMEType:    mcpAppMIMEType,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"prefersBorder": true,
+			},
+		},
+	}, func(_ context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		log.Printf("Received request for resource: %s", request.Params.URI)
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      request.Params.URI,
+					MIMEType: mcpAppMIMEType,
+					Text:     priceDashboardHTML,
+					Meta: mcp.Meta{
+						"ui": map[string]any{
+							"prefersBorder": true,
+						},
+					},
+				},
+			},
+		}, nil
+	})
+	log.Printf("Successfully added MCP App resource: %s", priceDashboardURI)
 
 	return server
 }

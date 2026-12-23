@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Price Dashboard</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, #ffffff);
+    --fg: var(--color-text-primary, #171717);
+    --muted: var(--color-text-secondary, #666666);
+    --border: var(--color-border-primary, #d4d4d4);
+    --card: var(--color-background-secondary, #f7f7f7);
+    --danger: var(--color-text-danger, #dc2626);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: var(--color-background-primary, #171717);
+    --fg: var(--color-text-primary, #fafafa);
+    --muted: var(--color-text-secondary, #a3a3a3);
+    --border: var(--color-border-primary, #3f3f3f);
+    --card: var(--color-background-secondary, #222222);
+    --danger: var(--color-text-danger, #f87171);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: transparent;
+    color: var(--fg);
+    font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  main { display: flex; flex-direction: column; gap: 12px; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  #subtitle { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+  #status { flex: none; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .card { padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .eyebrow { color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+  .value { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; }
+  #price { font-size: 30px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  #currency { color: var(--muted); font-size: 15px; font-weight: 600; }
+  .detail { margin-top: 8px; color: var(--muted); font-size: 12px; }
+  #fallback { margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); color: var(--fg); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #fallback.error, #card.error { border-color: var(--danger); }
+  #fallback.error { color: var(--danger); }
+  #card.error #price { color: var(--danger); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Price Dashboard</h1>
+      <p id="subtitle">Waiting for a stock_price or bitcoin_price result</p>
+    </div>
+    <span id="status">Connecting…</span>
+  </header>
+  <section id="card" class="card" hidden>
+    <div class="eyebrow" id="eyebrow">Latest price</div>
+    <div class="value"><span id="price">—</span><span id="currency"></span></div>
+    <div class="detail" id="detail"></div>
+  </section>
+  <pre id="fallback" hidden></pre>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const subtitle = $("subtitle");
+  const status = $("status");
+  const card = $("card");
+  const eyebrow = $("eyebrow");
+  const price = $("price");
+  const currency = $("currency");
+  const detail = $("detail");
+  const fallback = $("fallback");
+
+  const pending = new Map();
+  let nextId = 1;
+  let initialized = false;
+  let lastHeight = 0;
+
+  function send(message) {
+    window.parent.postMessage(message, "*");
+  }
+
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  function notify(method, params) {
+    send({ jsonrpc: "2.0", method, params });
+  }
+
+  function notifySize() {
+    if (!initialized) return;
+    const height = Math.ceil(document.documentElement.scrollHeight);
+    if (height > 0 && height !== lastHeight) {
+      lastHeight = height;
+      notify("ui/notifications/size-changed", { height });
+    }
+  }
+
+  function applyHostContext(context) {
+    if (!context) return;
+    if (context.theme === "light" || context.theme === "dark") {
+      document.documentElement.dataset.theme = context.theme;
+    }
+    const variables = context.styles && context.styles.variables;
+    if (variables) {
+      for (const [name, value] of Object.entries(variables)) {
+        if (typeof value === "string" && name.startsWith("--")) {
+          document.documentElement.style.setProperty(name, value);
+        }
+      }
+    }
+  }
+
+  function showFallback(text, isError) {
+    card.hidden = true;
+    fallback.hidden = false;
+    fallback.textContent = text || "The tool returned no content.";
+    fallback.classList.toggle("error", Boolean(isError));
+    status.textContent = isError ? "Error" : "Result";
+    notifySize();
+  }
+
+  function renderResult(result) {
+    const content = Array.isArray(result && result.content) ? result.content : [];
+    const text = content
+      .filter((item) => item && item.type === "text" && typeof item.text === "string")
+      .map((item) => item.text)
+      .join("\n");
+
+    if (!result || result.isError) {
+      subtitle.textContent = "The price lookup failed";
+      showFallback(text || "The tool returned an error.", true);
+      return;
+    }
+
+    const data = result.structuredContent;
+    if (data && typeof data.price === "number") {
+      const symbol = typeof data.symbol === "string" && data.symbol ? data.symbol : "";
+      const priceValue = data.price;
+      price.textContent = priceValue.toLocaleString(undefined, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: priceValue >= 1000 ? 2 : 4,
+      });
+      currency.textContent = data.currency || "";
+      eyebrow.textContent = symbol ? "Stock price" : "Bitcoin price";
+      subtitle.textContent = symbol
+        ? `Latest price for ${symbol}`
+        : `Latest Bitcoin price${data.currency ? " in " + data.currency : ""}`;
+      detail.textContent = data.asOf ? `As of ${data.asOf}` : "";
+      fallback.hidden = true;
+      card.hidden = false;
+      card.classList.remove("error");
+      status.textContent = "Result";
+      notifySize();
+      return;
+    }
+
+    subtitle.textContent = "Tool result";
+    showFallback(text, false);
+  }
+
+  function renderToolInput(params) {
+    const args = (params && params.arguments) || {};
+    fallback.hidden = true;
+    card.hidden = true;
+    if (args.symbol) {
+      subtitle.textContent = `Looking up stock price for ${args.symbol}…`;
+    } else {
+      const cur = typeof args.currency === "string" ? args.currency.trim().toUpperCase() : "";
+      subtitle.textContent = `Looking up Bitcoin price${cur ? " in " + cur : ""}…`;
+    }
+    status.textContent = "Loading…";
+    notifySize();
+  }
+
+  window.addEventListener("message", (event) => {
+    const message = event.data;
+    if (!message || typeof message !== "object" || message.jsonrpc !== "2.0") {
+      return;
+    }
+
+    if (message.id !== undefined && pending.has(message.id)) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) {
+        entry.reject(new Error(message.error.message || "Host request failed"));
+      } else {
+        entry.resolve(message.result);
+      }
+      return;
+    }
+
+    if (message.id !== undefined) {
+      // Acknowledge host requests such as ping and ui/resource-teardown.
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
+      return;
+    }
+
+    switch (message.method) {
+      case "ui/notifications/tool-input":
+        renderToolInput(message.params);
+        break;
+      case "ui/notifications/tool-result":
+        renderResult(message.params);
+        break;
+      case "ui/notifications/tool-cancelled":
+        subtitle.textContent = "Price lookup cancelled";
+        showFallback("The tool call was cancelled.", true);
+        break;
+      case "ui/notifications/host-context-changed":
+        applyHostContext(message.params);
+        notifySize();
+        break;
+      default:
+        break;
+    }
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(notifySize).observe(document.body);
+  }
+
+  (async () => {
+    try {
+      const init = await request("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "mcpserver-go-price-dashboard", version: "1.0.0" },
+        appCapabilities: {},
+      });
+      applyHostContext(init && init.hostContext);
+      notify("ui/notifications/initialized", {});
+      initialized = true;
+      status.textContent = "Connected";
+      notifySize();
+    } catch (error) {
+      status.textContent = "Disconnected";
+      subtitle.textContent = "Could not initialize the MCP Apps host connection";
+      console.error(error);
+    }
+  })();
+})();
+</script>
+</body>
+</html>
